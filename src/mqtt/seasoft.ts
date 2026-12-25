@@ -43,7 +43,7 @@ export interface UserEvent {
 }
 
 export interface PanelEvent {
-  code: string;     // SIA code: RR (herstart), YC/YK (comms storing/herstel)
+  code: string;     // SIA code: RR (herstart), YC/YK (comms storing/herstel), YT/YR (accu storing/herstel)
   text: string;     // panel description, e.g. "GEH. OK", "+PANEEL   M/K"
   device: string;   // module address, e.g. "004"
 }
@@ -186,9 +186,10 @@ export class SeasoftMqttClient extends EventEmitter {
             text:   ev.text ?? '',
           } as UserEvent);
         }
-        // Paneel-events zonder gebruiker: herstart (RR, "GEH. OK") en
-        // communicatiestoring/herstel (YC/YK, bijv. "+PANEEL M/K").
-        const PANEL_CODES = ['RR','YC','YK'];
+        // Paneel-events zonder gebruiker: herstart (RR, "GEH. OK"),
+        // communicatiestoring/herstel (YC/YK, bijv. "+PANEEL M/K") en
+        // accustoring/herstel (YT/YR, bijv. "+ACCU CENT").
+        const PANEL_CODES = ['RR','YC','YK','YT','YR'];
         if (ev.code && PANEL_CODES.includes(ev.code)) {
           this.emit('panel-event', {
             code:   ev.code,

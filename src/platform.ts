@@ -70,6 +70,7 @@ export interface PluginState {
   mqttBroker: string;
   zones: Record<number, { name: string; type: string; open: boolean; triggered: boolean }>;
   lastUpdated: string;
+  batteryFault?: boolean;  // accustoring gemeld (YT), nog geen herstel (YR)
 }
 
 export class GalaxyFlexPlatform implements DynamicPlatformPlugin {
@@ -179,6 +180,10 @@ export class GalaxyFlexPlatform implements DynamicPlatformPlugin {
         onFault:     config.notifyOnFault     ?? true,
         onArmDisarm: config.notifyOnArmDisarm ?? false,
       });
+      if (this.readBatteryFault()) {
+        this.log.info('Accustoring stond nog open vóór de herstart — niet opnieuw melden');
+        this.reporter.resumeBatteryFault();
+      }
       this.log.info(`iMessage meldingen actief (${notifyRecipients.length} ontvanger${notifyRecipients.length !== 1 ? 's' : ''})`);
     } else if (config.notifyEnabled) {
       this.log.warn('iMessage meldingen ingeschakeld maar geen ontvangers geconfigureerd');
@@ -620,6 +625,18 @@ export class GalaxyFlexPlatform implements DynamicPlatformPlugin {
         this.clearPanelFault();
         this.reporter?.onPanelComms(true, detail);
         break;
+      // Accustoring: de Storing-melder loopt al via de group/alarm-vlag; hier
+      // alleen de juiste oorzaak loggen en melden.
+      case 'YT':
+        this.log.warn(`Paneel meldt accustoring (YT: ${detail})`);
+        this.writeState({ batteryFault: true });
+        this.reporter?.onPanelBattery(false, detail);
+        break;
+      case 'YR':
+        this.log.info(`Accustoring opgeheven (YR: ${detail})`);
+        this.writeState({ batteryFault: false });
+        this.reporter?.onPanelBattery(true, detail);
+        break;
     }
   }
 
@@ -668,6 +685,15 @@ export class GalaxyFlexPlatform implements DynamicPlatformPlugin {
       } else if (isAlarmCode(msg.eventCode) || isRestoreCode(msg.eventCode)) {
         this.log.warn(`SIA event on unconfigured zone ${msg.zone} (${msg.eventCode})`);
       }
+    }
+  }
+
+  private readBatteryFault(): boolean {
+    try {
+      const state = JSON.parse(fs.readFileSync(this.stateFilePath, 'utf8')) as PluginState;
+      return state.batteryFault === true;
+    } catch {
+      return false;
     }
   }
 

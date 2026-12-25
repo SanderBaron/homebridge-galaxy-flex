@@ -25,6 +25,10 @@ export class AlarmReporter {
   private session?:    { start: Date; type: 'fire' | 'intrusion'; zones: string[] };
   private lastClearedAt = 0;
   private resetRequiredNotified = false;
+  private batteryFault = false;            // YT gezien, nog geen YR
+  private lastBatteryEvent?: { restored: boolean; at: number };
+  private batteryResumedAt?: number;       // open accustoring overgenomen na een herstart
+  private faultCoveredByBattery = false;   // algemene storing hoort bij de accustoring
 
   constructor(
     private readonly log: Logger,
@@ -126,6 +130,36 @@ export class AlarmReporter {
       : `⚠️ STORING alarmsysteem\nHet paneel meldt een communicatiestoring: ${detail}\nTijd: ${now}`);
   }
 
+  // Accustoring stond al open vóór een herstart van de plugin en is toen gemeld.
+  resumeBatteryFault(): void {
+    const at = Date.now();
+    this.batteryFault = true;
+    this.batteryResumedAt = at;
+    this.lastBatteryEvent = { restored: false, at };
+  }
+
+  // Accustoring gemeld/hersteld door het paneel (SIA YT/YR, "+ACCU CENT").
+  // Het paneel stuurt hetzelfde event soms dubbel → binnen een minuut één bericht.
+  onPanelBattery(restored: boolean, detail: string): void {
+    const at = Date.now();
+    const last = this.lastBatteryEvent;
+    const dubbel = last !== undefined && last.restored === restored && at - last.at < 60_000;
+    this.lastBatteryEvent = { restored, at };
+    this.batteryFault = !restored;
+    if (dubbel || !this.opts.onFault) return;
+
+    const now  = tijd(new Date(at));
+    const naam = /CENT/i.test(detail) ? 'Accustoring centrale' : 'Accustoring';
+    this.stuur(restored
+      ? `✅ ${naam} opgeheven (${detail}, ${now})`
+      : [
+        `⚠️ STORING alarmsysteem: ${naam.toLowerCase()}`,
+        `Het paneel meldt een probleem met de noodaccu (${detail}). Bij stroomuitval kun je niet op de accu rekenen.`,
+        'Laat de accu controleren en zo nodig vervangen.',
+        `Tijd: ${now}`,
+      ].join('\n'));
+  }
+
   // Paneel wacht al een tijd op een handmatige reset ("reset gevraagd" op het
   // bediendeel) zonder dat er een alarm of HomeKit-uitschakeling aan voorafging.
   onPanelResetRequired(): void {
@@ -149,9 +183,29 @@ export class AlarmReporter {
   onFault(active: boolean): void {
     if (!this.opts.onFault) return;
     const now = new Date();
-    this.stuur(active
-      ? `⚠️ STORING alarmsysteem\nHet paneel meldt een storing (sabotage of communicatie) zonder zone-alarm.\nTijd: ${tijd(now)}`
-      : `✅ Storing alarmsysteem opgeheven (${tijd(now)})`);
+
+    if (active) {
+      // Net een accustoring gemeld → dit is dezelfde storing, geen tweede bericht.
+      const last = this.lastBatteryEvent;
+      // Na een herstart komt de alarmvlag pas binnen zodra de module weer verbonden is.
+      const net       = last !== undefined && now.getTime() - last.at < 15_000;
+      const hervat    = this.batteryResumedAt !== undefined && now.getTime() - this.batteryResumedAt < 120_000;
+      this.faultCoveredByBattery = this.batteryFault && (net || hervat);
+      if (this.faultCoveredByBattery) return;
+      this.stuur(`⚠️ STORING alarmsysteem\nHet paneel meldt een storing zonder zone-alarm. De oorzaak is niet doorgegeven (bijvoorbeeld sabotage, communicatie, accu of netspanning); kijk op het bediendeel.\nTijd: ${tijd(now)}`);
+      return;
+    }
+
+    // De alarmvlag verdwijnt ook bij uitschakelen; de accu is pas in orde na een YR.
+    const covered = this.faultCoveredByBattery;
+    this.faultCoveredByBattery = false;
+    if (covered) {
+      if (this.batteryFault) {
+        this.stuur(`ℹ️ Storingsvlag gewist (${tijd(now)}), maar de accustoring is nog niet hersteld gemeld.`);
+      }
+      return; // na een YR is het herstelbericht al verstuurd
+    }
+    this.stuur(`✅ Storing alarmsysteem opgeheven (${tijd(now)})`);
   }
 
   private stuur(tekst: string): void {
