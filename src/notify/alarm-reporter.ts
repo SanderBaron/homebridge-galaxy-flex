@@ -19,16 +19,19 @@ function duurTekst(ms: number): string {
   return `${Math.round(s / 60)} minuten`;
 }
 
+// Voedingsstoringen die het paneel zelf bij naam meldt
+export type PowerCause = 'battery' | 'mains';
+
 export class AlarmReporter {
   private lastArm?:    { name: string; time: Date };
   private lastDisarm?: { name: string; time: Date };
   private session?:    { start: Date; type: 'fire' | 'intrusion'; zones: string[] };
   private lastClearedAt = 0;
   private resetRequiredNotified = false;
-  private batteryFault = false;            // YT gezien, nog geen YR
-  private lastBatteryEvent?: { restored: boolean; at: number };
-  private batteryResumedAt?: number;       // open accustoring overgenomen na een herstart
-  private faultCoveredByBattery = false;   // algemene storing hoort bij de accustoring
+  private readonly openPower = new Set<PowerCause>(); // gemeld, nog geen herstel
+  private readonly lastPower = new Map<PowerCause, { restored: boolean; at: number }>();
+  private powerResumedAt?: number;         // open storing overgenomen na een herstart
+  private faultCoveredByPower = false;     // algemene storing hoort bij accu/netspanning
 
   constructor(
     private readonly log: Logger,
@@ -130,25 +133,39 @@ export class AlarmReporter {
       : `⚠️ STORING alarmsysteem\nHet paneel meldt een communicatiestoring: ${detail}\nTijd: ${now}`);
   }
 
-  // Accustoring stond al open vóór een herstart van de plugin en is toen gemeld.
-  resumeBatteryFault(): void {
+  // Accu-/netstoring stond al open vóór een herstart van de plugin en is toen gemeld.
+  resumePowerFaults(causes: PowerCause[]): void {
     const at = Date.now();
-    this.batteryFault = true;
-    this.batteryResumedAt = at;
-    this.lastBatteryEvent = { restored: false, at };
+    this.powerResumedAt = at;
+    for (const cause of causes) {
+      this.openPower.add(cause);
+      this.lastPower.set(cause, { restored: false, at });
+    }
   }
 
-  // Accustoring gemeld/hersteld door het paneel (SIA YT/YR, "+ACCU CENT").
+  // Accu (SIA YT/YR, "+ACCU CENT") of netspanning (AT/AR) gestoord/hersteld.
   // Het paneel stuurt hetzelfde event soms dubbel → binnen een minuut één bericht.
-  onPanelBattery(restored: boolean, detail: string): void {
+  onPanelPower(cause: PowerCause, restored: boolean, detail: string): void {
     const at = Date.now();
-    const last = this.lastBatteryEvent;
+    const last = this.lastPower.get(cause);
     const dubbel = last !== undefined && last.restored === restored && at - last.at < 60_000;
-    this.lastBatteryEvent = { restored, at };
-    this.batteryFault = !restored;
+    this.lastPower.set(cause, { restored, at });
+    if (restored) this.openPower.delete(cause);
+    else          this.openPower.add(cause);
     if (dubbel || !this.opts.onFault) return;
 
-    const now  = tijd(new Date(at));
+    const now = tijd(new Date(at));
+    if (cause === 'mains') {
+      this.stuur(restored
+        ? `✅ Netspanning alarmsysteem hersteld (${detail}, ${now})`
+        : [
+          '⚠️ STORING alarmsysteem: netspanning uitgevallen',
+          `Het paneel meldt uitval van de netspanning (${detail}) en draait nu op de noodaccu.`,
+          ...(this.openPower.has('battery') ? ['Let op: er staat ook een accustoring open, het alarm kan uitvallen.'] : []),
+          `Tijd: ${now}`,
+        ].join('\n'));
+      return;
+    }
     const naam = /CENT/i.test(detail) ? 'Accustoring centrale' : 'Accustoring';
     this.stuur(restored
       ? `✅ ${naam} opgeheven (${detail}, ${now})`
@@ -185,25 +202,25 @@ export class AlarmReporter {
     const now = new Date();
 
     if (active) {
-      // Net een accustoring gemeld → dit is dezelfde storing, geen tweede bericht.
-      const last = this.lastBatteryEvent;
+      // Net een accu-/netstoring gemeld → dit is dezelfde storing, geen tweede bericht.
       // Na een herstart komt de alarmvlag pas binnen zodra de module weer verbonden is.
-      const net       = last !== undefined && now.getTime() - last.at < 15_000;
-      const hervat    = this.batteryResumedAt !== undefined && now.getTime() - this.batteryResumedAt < 120_000;
-      this.faultCoveredByBattery = this.batteryFault && (net || hervat);
-      if (this.faultCoveredByBattery) return;
+      const t      = now.getTime();
+      const hervat = this.powerResumedAt !== undefined && t - this.powerResumedAt < 120_000;
+      this.faultCoveredByPower = [...this.openPower].some(c => hervat || t - this.lastPower.get(c)!.at < 15_000);
+      if (this.faultCoveredByPower) return;
       this.stuur(`⚠️ STORING alarmsysteem\nHet paneel meldt een storing zonder zone-alarm. De oorzaak is niet doorgegeven (bijvoorbeeld sabotage, communicatie, accu of netspanning); kijk op het bediendeel.\nTijd: ${tijd(now)}`);
       return;
     }
 
-    // De alarmvlag verdwijnt ook bij uitschakelen; de accu is pas in orde na een YR.
-    const covered = this.faultCoveredByBattery;
-    this.faultCoveredByBattery = false;
+    // De alarmvlag verdwijnt ook bij uitschakelen; accu/netspanning zijn pas in orde na YR/AR.
+    const covered = this.faultCoveredByPower;
+    this.faultCoveredByPower = false;
     if (covered) {
-      if (this.batteryFault) {
-        this.stuur(`ℹ️ Storingsvlag gewist (${tijd(now)}), maar de accustoring is nog niet hersteld gemeld.`);
+      if (this.openPower.size > 0) {
+        const open = [...this.openPower].map(c => c === 'mains' ? 'netspanning' : 'accu').join(' en ');
+        this.stuur(`ℹ️ Storingsvlag gewist (${tijd(now)}), maar nog geen herstel gemeld van: ${open}.`);
       }
-      return; // na een YR is het herstelbericht al verstuurd
+      return; // na een YR/AR is het herstelbericht al verstuurd
     }
     this.stuur(`✅ Storing alarmsysteem opgeheven (${tijd(now)})`);
   }

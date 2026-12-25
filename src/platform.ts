@@ -20,7 +20,7 @@ import { AlarmLighting, AlarmLightingConfig } from './hue/alarm-lighting';
 import { UserSensorAccessory } from './accessories/user-sensor';
 import { FaultSensorAccessory } from './accessories/fault-sensor';
 import { IMessageSender } from './notify/imessage';
-import { AlarmReporter } from './notify/alarm-reporter';
+import { AlarmReporter, PowerCause } from './notify/alarm-reporter';
 
 export interface GalaxyFlexConfig extends PlatformConfig {
   // SIA receiver
@@ -71,6 +71,7 @@ export interface PluginState {
   zones: Record<number, { name: string; type: string; open: boolean; triggered: boolean }>;
   lastUpdated: string;
   batteryFault?: boolean;  // accustoring gemeld (YT), nog geen herstel (YR)
+  mainsFault?: boolean;    // netspanning uitgevallen (AT), nog geen herstel (AR)
 }
 
 export class GalaxyFlexPlatform implements DynamicPlatformPlugin {
@@ -90,11 +91,13 @@ export class GalaxyFlexPlatform implements DynamicPlatformPlugin {
   private faultSensor?: FaultSensorAccessory;
   private readonly zonesInAlarm: Set<number> = new Set(); // zones die nu attr.alarm:1 melden
   private faultTimer?: ReturnType<typeof setTimeout>;
-  // De Storing-melder heeft twee bronnen die elkaar niet mogen wegdrukken:
+  // De Storing-melder heeft meerdere bronnen die elkaar niet mogen wegdrukken:
   // de group/alarm-storing (genericFault, bestaand pad) en paneel-events zoals
-  // herstart/comms-storing (panelFault, met eigen auto-clear).
+  // herstart/comms-storing (panelFault, met eigen auto-clear) en accu-/netstoring (tot herstel).
   private genericFault = false;
   private panelFault = false;
+  private batteryFault = false; // accustoring: blijft aan tot het paneel herstel (YR) meldt
+  private mainsFault = false;   // netspanning uit: blijft aan tot herstel (AR)
   private panelFaultTimer?: ReturnType<typeof setTimeout>;
   private readonly stateFilePath: string;
   private readonly fileLog: FileLog;
@@ -172,6 +175,16 @@ export class GalaxyFlexPlatform implements DynamicPlatformPlugin {
       this.log.info('Hue alarm lighting ready');
     }
 
+    // Accu-/netstoring van vóór een herstart overnemen: niet opnieuw melden, en de
+    // Storing-melder blijft aan tot het paneel herstel meldt.
+    const openCauses = this.readOpenPowerFaults();
+    if (openCauses.length > 0) {
+      this.log.info(`Nog open van vóór de herstart: ${openCauses.join(', ')} — niet opnieuw melden`);
+    }
+    this.batteryFault = openCauses.includes('battery');
+    this.mainsFault = openCauses.includes('mains');
+    this.updateFaultSensor();
+
     // iMessage meldingen via de Berichten-app op deze Mac
     const notifyRecipients = (config.notifyRecipients ?? []).map(r => r.phone?.trim()).filter(Boolean) as string[];
     if (config.notifyEnabled && notifyRecipients.length > 0) {
@@ -180,10 +193,7 @@ export class GalaxyFlexPlatform implements DynamicPlatformPlugin {
         onFault:     config.notifyOnFault     ?? true,
         onArmDisarm: config.notifyOnArmDisarm ?? false,
       });
-      if (this.readBatteryFault()) {
-        this.log.info('Accustoring stond nog open vóór de herstart — niet opnieuw melden');
-        this.reporter.resumeBatteryFault();
-      }
+      if (openCauses.length > 0) this.reporter.resumePowerFaults(openCauses);
       this.log.info(`iMessage meldingen actief (${notifyRecipients.length} ontvanger${notifyRecipients.length !== 1 ? 's' : ''})`);
     } else if (config.notifyEnabled) {
       this.log.warn('iMessage meldingen ingeschakeld maar geen ontvangers geconfigureerd');
@@ -595,7 +605,7 @@ export class GalaxyFlexPlatform implements DynamicPlatformPlugin {
   }
 
   private updateFaultSensor(): void {
-    const fault = this.genericFault || this.panelFault;
+    const fault = this.genericFault || this.panelFault || this.batteryFault || this.mainsFault;
     if (this.faultSensor && this.faultSensor.isFault() !== fault) {
       this.faultSensor.setFault(fault);
     }
@@ -625,17 +635,33 @@ export class GalaxyFlexPlatform implements DynamicPlatformPlugin {
         this.clearPanelFault();
         this.reporter?.onPanelComms(true, detail);
         break;
-      // Accustoring: de Storing-melder loopt al via de group/alarm-vlag; hier
-      // alleen de juiste oorzaak loggen en melden.
       case 'YT':
         this.log.warn(`Paneel meldt accustoring (YT: ${detail})`);
+        this.batteryFault = true;
+        this.updateFaultSensor();
         this.writeState({ batteryFault: true });
-        this.reporter?.onPanelBattery(false, detail);
+        this.reporter?.onPanelPower('battery', false, detail);
         break;
       case 'YR':
         this.log.info(`Accustoring opgeheven (YR: ${detail})`);
+        this.batteryFault = false;
+        this.updateFaultSensor();
         this.writeState({ batteryFault: false });
-        this.reporter?.onPanelBattery(true, detail);
+        this.reporter?.onPanelPower('battery', true, detail);
+        break;
+      case 'AT':
+        this.log.warn(`Paneel meldt uitval netspanning (AT: ${detail})`);
+        this.mainsFault = true;
+        this.updateFaultSensor();
+        this.writeState({ mainsFault: true });
+        this.reporter?.onPanelPower('mains', false, detail);
+        break;
+      case 'AR':
+        this.log.info(`Netspanning hersteld (AR: ${detail})`);
+        this.mainsFault = false;
+        this.updateFaultSensor();
+        this.writeState({ mainsFault: false });
+        this.reporter?.onPanelPower('mains', true, detail);
         break;
     }
   }
@@ -688,12 +714,15 @@ export class GalaxyFlexPlatform implements DynamicPlatformPlugin {
     }
   }
 
-  private readBatteryFault(): boolean {
+  private readOpenPowerFaults(): PowerCause[] {
     try {
       const state = JSON.parse(fs.readFileSync(this.stateFilePath, 'utf8')) as PluginState;
-      return state.batteryFault === true;
+      const open: PowerCause[] = [];
+      if (state.batteryFault === true) open.push('battery');
+      if (state.mainsFault === true) open.push('mains');
+      return open;
     } catch {
-      return false;
+      return [];
     }
   }
 
